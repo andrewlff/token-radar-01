@@ -5,8 +5,9 @@
 // out/data.js (what the page loads) and out/dossier.json (what the gate reads),
 // then copies dashboard/ and screenshots/ into out/ for the dossier.
 
-import { readFileSync, writeFileSync, mkdirSync, copyFileSync, readdirSync } from 'node:fs';
-import { join } from 'node:path';
+import { readFileSync, writeFileSync, mkdirSync, copyFileSync, readdirSync, chmodSync } from 'node:fs';
+import { join, dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { buildDossier } from './vendor/makefun-board.ts';
 import {
   BASE_MULTIPLE, GROWTH_WEIGHT, GROWTH_FLOOR, GROWTH_CAP,
@@ -22,8 +23,12 @@ function parseArg(name: string): string | null {
   return i >= 0 && process.argv[i + 1] !== undefined ? process.argv[i + 1] : null;
 }
 
-const input = parseArg('--input') ?? './input/snapshot.json';
-const outDir = process.env.MAKEFUN_OUTPUT_DIR || './out';
+// The grader runs node /bot/main.ts from /, so nothing may lean on the working
+// directory: the repository is found from this file, and the input and the output
+// are the grader's own mounts unless a path is given.
+const repoDir = dirname(fileURLToPath(import.meta.url));
+const input = parseArg('--input') ?? '/input/snapshot.json';
+const outDir = process.env.MAKEFUN_OUTPUT_DIR || '/output';
 
 // ---------------------------------------------------------------- farm plan
 
@@ -194,8 +199,19 @@ writeFileSync(join(outDir, 'data.js'), 'window.RADAR=' + JSON.stringify(radar) +
 // Copy dashboard and screenshots into out so buildDossier can read them.
 mkdirSync(join(outDir, 'dashboard'), { recursive: true });
 mkdirSync(join(outDir, 'screenshots'), { recursive: true });
-for (const f of readdirSync('./dashboard')) copyFileSync(join('./dashboard', f), join(outDir, 'dashboard', f));
-for (const f of readdirSync('./screenshots')) copyFileSync(join('./screenshots', f), join(outDir, 'screenshots', f));
+// Copy from the repository itself, not from the working directory, and make every
+// copy world-readable: the source is read-only in the grader and copyFileSync keeps
+// that mode, while the grader reads /output as another user.
+for (const f of readdirSync(join(repoDir, 'dashboard'))) {
+  const dst = join(outDir, 'dashboard', f);
+  copyFileSync(join(repoDir, 'dashboard', f), dst);
+  chmodSync(dst, 0o644);
+}
+for (const f of readdirSync(join(repoDir, 'screenshots'))) {
+  const dst = join(outDir, 'screenshots', f);
+  copyFileSync(join(repoDir, 'screenshots', f), dst);
+  chmodSync(dst, 0o644);
+}
 
 const dossier = buildDossier(outDir, { text_max_bytes: 65536 });
 writeFileSync(join(outDir, 'dossier.json'), Buffer.from(dossier));
