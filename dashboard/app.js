@@ -197,7 +197,7 @@
   });
   var padX = (xMax - xMin) * 0.06 + 0.4, padY = (yMax - yMin) * 0.06 + 0.4;
   xMin -= padX; xMax += padX; yMin -= padY; yMax += padY;
-  var W = 760, H = 330, mg = { l: 46, r: 10, t: 10, b: 24 };
+  var W = 520, H = 200, mg = { l: 40, r: 8, t: 8, b: 20 };
   function SX(x) { return mg.l + (x - xMin) / (xMax - xMin) * (W - mg.l - mg.r); }
   function SY(y) { return H - mg.b - (y - yMin) / (yMax - yMin) * (H - mg.t - mg.b); }
 
