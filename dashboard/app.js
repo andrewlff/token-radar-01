@@ -23,8 +23,6 @@
   var MONO = 'ui-monospace, Consolas, monospace';
 
   var count = function (arr, fn) { var c = 0, i; for (i = 0; i < arr.length; i++) if (fn(arr[i])) c++; return c; };
-  // One group per ranked protocol, read off its own verdict: a CEX, bridge or liquid-staking
-  // product of a token that already trades is set aside first, whatever its plan pays.
   function group(r) {
     if (r.lane === 'set-aside') return 'set-aside';
     if (r.verdict === 'Farm') return 'farmable';
@@ -66,7 +64,6 @@
 
   var colLane = { 'farmable': '#35d6a4', 'watching': '#8b95a7', 'skip': '#ff6b6b', 'set-aside': '#a78bfa', 'traded': '#4cc2ff' };
 
-  // ---- masthead ----
   $('stamp').textContent = 'snapshot ' + (B.as_of || '') + ' · ' + total + ' protocols · ' +
     board.length + ' pre-token in play · ' + tradedRows.length + ' token trades';
   $('lede').textContent = 'Every pre-token protocol in the snapshot is ranked by the value a launch would have: ' +
@@ -83,7 +80,6 @@
     ' · watchlist ' + B.watch_covered + '/' + B.watchlist_size +
     ' · model fit on ' + model.n + ' traded protocols, shipped variant ' + shipped + ', R² ' + fnum(model.r2, 3);
 
-  // ---- kpi cards ----
   var kpis = [
     { v: '×' + fnum(model.missLoo) + ' / ×' + fnum(model.missWf), l: 'held-out miss, leave-one-out / walk-forward (flat baseline ×' + fnum(model.missBaselineLoo) + ' / ×' + fnum(model.missBaselineWf) + ')' },
     { v: '' + (model.n || 0), l: 'traded protocols the fit learns from, each with a recorded market cap' },
@@ -98,7 +94,6 @@
   }
   $('kpis').innerHTML = kh;
 
-  // ---- protocol accounting ----
   $('acctNote').textContent = 'all ' + total + ' snapshot protocols sit in exactly one group, counted from the same board the table reads';
   var groups = [
     { name: 'farmable', n: groupCount['farmable'], c: colLane['farmable'], hint: 'net positive at $100 and at least $20 an hour' },
@@ -122,7 +117,6 @@
     '✓ groups sum to ' + total + ' of ' + total + ' · ' +
     '✓ ' + (board.length - B.watch_covered) + ' rows sit outside the watchlist';
 
-  // ---- out-of-sample table: baseline and the three variants, added in order ----
   var th = '<thead><tr><th>terms, added in order</th><th>miss LOO</th><th>miss WF</th><th>R²</th><th>learns from</th></tr></thead><tbody>';
   var baseLoo = model.missBaselineLoo, baseWf = model.missBaselineWf;
   th += '<tr><td>flat rate, no fit</td><td>×' + fnum(baseLoo) + '</td><td>×' + fnum(baseWf) +
@@ -137,7 +131,6 @@
   th += '</tbody>';
   $('terms').innerHTML = th;
 
-  // ---- variant cards ----
   var vh = '<div class="vhead">value = exp(fit) × growth factor × age factor, each factor fitted on the same ' +
     (model.n || 0) + ' traded protocols; shipped on the better of the two held-out misses, never on R² alone.</div>';
   vh += '<div class="vrow">';
@@ -153,7 +146,6 @@
     fnum(model.ageSlope, 3) + ' on ln age · lower growth and a longer no-token run each lower the value.</div>';
   $('variants').innerHTML = vh;
 
-  // ---- how to read ----
   var share = 2;
   var readH = '<h3>Rank</h3><p>rank 1 is the highest implied value on the board; the value never rises as the rank goes down. ' +
     'A protocol whose token already trades is counted in the accounting above but never ranked.</p>';
@@ -165,7 +157,6 @@
     'Farm means the position is worth opening at that size; Watch means it clears $100 but not the hourly floor; Skip means it does not pay.</p>';
   $('read').innerHTML = readH;
 
-  // ---- scatter ----
   var med = medianFeatures();
   var topCat = mostCommonCategory();
   var medianOdds = median(board.map(function (r) { return r.odds || 0; }));
@@ -234,7 +225,6 @@
   $('scatter').innerHTML = svg;
   $('scatterNote').textContent = 'x = ln TVL, y = ln implied value (ln market cap for a traded token); the line is fitCurve() and the ribbon its P25–P75 band';
 
-  // ---- lanes chips ----
   var laneLabels = [['all', board.length, true], ['farmable', groupCount['farmable']], ['watching', groupCount['watching']],
     ['skip', groupCount['skip']], ['set-aside', groupCount['set-aside']], ['traded', groupCount['traded']]];
   var chips = '';
@@ -255,7 +245,6 @@
     });
   }
 
-  // ---- filters ----
   var state = { lane: 'all', laneSet: false, cat: 'all', tvl: 'all', minOdds: 0, q: '', sort: { key: 'rank', dir: 1 } };
   function buildCatFilter() {
     var sel = $('fCat');
@@ -281,7 +270,6 @@
     }
   }
 
-  // ---- table ----
   var cols = [
     { key: 'rank', label: '#', s: true },
     { key: 'name', label: 'protocol', s: true, l: true },
@@ -382,7 +370,6 @@
     $('count').textContent = rows.length + ' rows · TVL ' + fmt(sumTvl) + ' · implied ' + fmt(sumImp);
   }
 
-  // ---- detail drawer ----
   function findRow(slug) {
     for (var i = 0; i < ALL.length; i++) if (ALL[i].slug === slug) return ALL[i];
     return null;
@@ -421,7 +408,6 @@
   $('close').addEventListener('click', function () { $('drawer').hidden = true; });
   $('drawer').addEventListener('click', function (e) { if (e.target === this) this.hidden = true; });
 
-  // ---- filter events ----
   $('fCat').addEventListener('change', function () { state.cat = this.value; render(); });
   $('fTvl').addEventListener('change', function () { state.tvl = this.value; render(); });
   $('fOdds').addEventListener('input', function () { state.minOdds = parseInt(this.value, 10) / 100; render(); });
@@ -452,7 +438,6 @@
     URL.revokeObjectURL(a.href);
   });
 
-  // ---- helpers ----
   function tvlTier(t) { if (t < 1e8) return '<100M'; if (t < 1e9) return '100M-1B'; if (t < 5e9) return '1B-5B'; return '>5B'; }
   function medianFeatures() {
     var ages = board.map(function (r) { return r.age_days || 365; });
@@ -487,7 +472,6 @@
     });
   }
 
-  // ---- initial state from URL ----
   var params = new URLSearchParams(location.search);
   var sSlug = params.get('slug');
   var sLane = params.get('lane');

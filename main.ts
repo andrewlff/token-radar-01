@@ -177,11 +177,10 @@ const data = {
 };
 
 const js = `window.RADAR=${JSON.stringify(data)};`;
-// The page lives at out/dashboard/index.html and loads data.js relative to itself,
-// so write a copy into the dashboard output directory (and one at the output root).
+// The page reads ../data.js; the data stays out of dashboard/ so the dossier
+// spends its 64 KiB on code rather than on the board it already carries.
 mkdirSync(join(outDir, 'dashboard'), { recursive: true });
 writeFileSync(join(outDir, 'data.js'), js);
-writeFileSync(join(outDir, 'dashboard', 'data.js'), js);
 
 // Copy dashboard/ and screenshots/ into the output dir, chmod every copy 0644.
 for (const sub of ['dashboard', 'screenshots']) {
@@ -194,6 +193,12 @@ for (const sub of ['dashboard', 'screenshots']) {
     }
   }
 }
+
+// The value model, copied into dashboard/ so the dossier's 64 KiB carries the
+// fitting code next to the page it feeds, not only the page.
+try {
+  writeFileSync(join(outDir, 'dashboard', 'model.txt'), readFileSync(join(here, 'lib', 'model.ts')));
+} catch { /* leave it out when the source is not beside the build */ }
 
 // dossier.json
 writeFileSync(
