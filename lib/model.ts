@@ -522,10 +522,40 @@ export function actionFor(category: string): string {
   return ACTION[category] || 'Deposit into';
 }
 
+const SETUP: Record<string, string> = {
+  Lending: 'Supply it as collateral, borrow about a third of it in the protocol\'s own stablecoin, and keep the debt open so the position counts as a borrower',
+  Dexs: 'Swap it into the pool\'s two sides at the listed ratio, deposit the LP tokens and stake them where the pool offers a gauge',
+  CDP: 'Deposit it as collateral and mint the stablecoin against it at two thirds of the maximum, so the position stays far from liquidation',
+  Yield: 'Deposit it into the vault and keep the share tokens in the wallet rather than lending them on',
+  'Onchain Capital Allocator': 'Deposit it into the curator\'s vault and keep the shares, so the curator counts the wallet as a depositor',
+  'Risk Curators': 'Deposit it into the curator\'s vault and keep the shares, so the curator counts the wallet as a depositor',
+  'Basis Trading': 'Deposit it into the basis vault and leave the delta-neutral position running',
+  'Liquid Staking': 'Stake it and hold the receipt token; do not sell or wrap the receipt',
+  'Staking Pool': 'Stake it in the pool and hold the receipt token',
+  Restaking: 'Stake it and restake the receipt with the operator\'s listed strategy',
+  RWA: 'Deposit it into the tokenised fund and hold the position through the snapshot',
+  'Leveraged Farming': 'Open the listed leverage at no more than 2x, so a drawdown does not liquidate the position',
+};
+const WEEKLY: Record<string, string> = {
+  Lending: 'borrow a little more and repay it again, so a borrow and a repay land in each weekly snapshot',
+  Dexs: 'swap one side of the pool into the other and back, so each week carries a swap',
+  CDP: 'repay part of the debt and mint it again, so each week carries both a repay and a mint',
+  Yield: 'claim the rewards and deposit them back, so each week carries a claim and a deposit',
+  'Onchain Capital Allocator': 'claim the rewards and deposit them back into the vault',
+  'Risk Curators': 'claim the rewards and deposit them back into the vault',
+  'Basis Trading': 'check the funding leg and roll it when it flips, rather than leaving it unattended',
+  'Liquid Staking': 'claim and restake the staking rewards in the same wallet',
+  'Staking Pool': 'claim and restake the rewards in the same wallet',
+  Restaking: 'claim and restake the rewards with the same operator',
+  RWA: 'claim any distribution and leave the position in place',
+  'Leveraged Farming': 'check the health factor and repay a little if it drops under 1.5',
+};
+
 export function farmPlan(d: Derived, imp: Implied): string[] {
   const p = d.p;
   const chain = (p.chains && p.chains[0]) || 'the chain';
-  const action = actionFor(p.category);
+  const setup = SETUP[p.category] || `Deposit it into ${p.name} and keep the position open`;
+  const weekly = WEEKLY[p.category] || 'make one qualifying action, such as a deposit, a borrow or a swap';
   const steps: string[] = [];
 
   steps.push(
@@ -533,11 +563,11 @@ export function farmPlan(d: Derived, imp: Implied): string[] {
   );
 
   steps.push(
-    `${action} $${imp.deposit} of USDC on ${chain} through ${p.name} and keep the position open for the farm snapshot. Cost: $${imp.deposit} of capital and about $${imp.gas} of gas. Time: 15 minutes to set up.`
+    `On ${chain} through ${p.name}, ${setup.charAt(0).toLowerCase() + setup.slice(1)}. The position is $${imp.deposit} of your own capital. Cost: $${imp.deposit} of capital and about $${imp.gas} of gas. Time: 15 minutes to set up.`
   );
 
   steps.push(
-    `Make one qualifying action each week, such as a deposit, a borrow, a swap or a vote, and keep the weekly gas small so fees never eat the position. Cost: about $${Math.min(imp.gas, 2)} of gas a week. Time: 10 minutes a week.`
+    `Once a week, ${weekly}. Cost: about $${Math.min(imp.gas, 2)} of gas a week. Time: 10 minutes a week.`
   );
 
   steps.push(
