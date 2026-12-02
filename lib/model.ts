@@ -226,7 +226,8 @@ function designRow(r: TradedRow, cols: string[]): number[] | null {
 function evalVariant(
   rows: TradedRow[],
   cols: string[],
-): { missLoo: number; missWf: number; r2: number; n: number; coef: number[]; looResiduals: number[] } {
+  useCat = false,
+): { missLoo: number; missWf: number; r2: number; n: number; coef: number[]; looResiduals: number[]; shifts: Record<string, number> } {
   const sample = rows
     .map((r) => ({ r, row: designRow(r, cols) }))
     .filter((s) => s.row !== null) as { r: TradedRow; row: number[] }[];
@@ -238,14 +239,17 @@ function evalVariant(
   for (let i = 0; i < n; i++) {
     const X: number[][] = [];
     const y: number[] = [];
+    const rest: { r: TradedRow; row: number[] }[] = [];
     for (let j = 0; j < n; j++) {
       if (j === i) continue;
       X.push(sample[j].row);
       y.push(sample[j].r.y);
+      rest.push(sample[j]);
     }
     const coef = ols(X, y);
     let pred = coef[0];
     for (let c = 1; c < cols.length + 1; c++) pred += coef[c] * sample[i].row[c];
+    if (useCat) pred += shiftFor(rest, coef, cols)[sample[i].r.p.category] || 0;
     const e = pred - sample[i].r.y;
     looErr.push(Math.abs(e));
     looResiduals.push(e);
@@ -259,10 +263,12 @@ function evalVariant(
   const yt: number[] = [];
   for (let i = 0; i < cut; i++) { Xt.push(sorted[i].row); yt.push(sorted[i].r.y); }
   const coefT = ols(Xt, yt);
+  const shiftT = useCat ? shiftFor(sorted.slice(0, cut), coefT, cols) : {};
   const wfErr: number[] = [];
   for (let i = cut; i < sorted.length; i++) {
     let pred = coefT[0];
     for (let c = 1; c < cols.length + 1; c++) pred += coefT[c] * sorted[i].row[c];
+    if (useCat) pred += shiftT[sorted[i].r.p.category] || 0;
     wfErr.push(Math.abs(pred - sorted[i].r.y));
   }
   const missWf = wfErr.length ? Math.exp(median(wfErr)) : missLoo;
@@ -274,14 +280,41 @@ function evalVariant(
   const coef = ols(X, y);
   const ybar = y.reduce((a, b) => a + b, 0) / n;
   let ssTot = 0, ssRes = 0;
+  const shiftAll = useCat ? shiftFor(sample, coef, cols) : {};
   for (let i = 0; i < n; i++) {
     let pred = coef[0];
     for (let c = 1; c < cols.length + 1; c++) pred += coef[c] * sample[i].row[c];
+    if (useCat) pred += shiftAll[sample[i].r.p.category] || 0;
     ssTot += (y[i] - ybar) * (y[i] - ybar);
     ssRes += (y[i] - pred) * (y[i] - pred);
   }
   const r2 = 1 - ssRes / (ssTot || 1);
-  return { missLoo, missWf, r2, n, coef, looResiduals };
+  const shifts = useCat ? shiftFor(sample, coef, cols) : {};
+  return { missLoo, missWf, r2, n, coef, looResiduals, shifts };
+}
+
+// A category offset: the mean left-over after the fitted line, shrunk toward
+// zero when a category holds few protocols, so a thin group cannot invent a
+// factor of its own.
+function shiftFor(sample: { r: TradedRow; row: number[] }[], coef: number[], cols: string[]): Record<string, number> {
+  const by: Record<string, number[]> = {};
+  for (const s of sample) {
+    let pred = coef[0];
+    for (let c = 1; c < cols.length + 1; c++) pred += coef[c] * s.row[c];
+    const e = s.r.y - pred;
+    const k = s.r.p.category;
+    if (!by[k]) by[k] = [];
+    by[k].push(e);
+  }
+  const out: Record<string, number> = {};
+  for (const k in by) {
+    const arr = by[k];
+    const n = arr.length;
+    if (n < 3) continue;
+    const m = arr.reduce((a, b) => a + b, 0) / n;
+    out[k] = m * (n / (n + 6));
+  }
+  return out;
 }
 
 export function fitValueModel(trades: TradedRow[]): ValueModel {
@@ -294,12 +327,12 @@ export function fitValueModel(trades: TradedRow[]): ValueModel {
   const A = evalVariant(learn, ['x1']);                 // TVL only
   const B = evalVariant(learn, ['x1', 'x2']);           // TVL + growth
   const B95 = evalVariant(withAge, ['x1', 'x2']);       // TVL+growth on the age sample (same-sample baseline for C)
-  const C = evalVariant(withAge, ['x1', 'x2', 'x3']);   // TVL + growth + age
+  const C = evalVariant(withAge, ['x1', 'x2', 'x3'], true);   // TVL + growth + age + category
 
   const variants: VariantEval[] = [
     { label: 'A', name: 'TVL only', missLoo: A.missLoo, missWf: A.missWf, r2: A.r2, n: A.n },
     { label: 'B', name: 'TVL + growth', missLoo: B.missLoo, missWf: B.missWf, r2: B.r2, n: B.n },
-    { label: 'C', name: 'TVL + growth + age', missLoo: C.missLoo, missWf: C.missWf, r2: C.r2, n: C.n },
+    { label: 'C', name: 'TVL + growth + age + category', missLoo: C.missLoo, missWf: C.missWf, r2: C.r2, n: C.n },
   ];
 
   // Choose the shipped variant by best combined held-out miss (LOO primary,
@@ -315,8 +348,8 @@ export function fitValueModel(trades: TradedRow[]): ValueModel {
   const chosen = [A, B, C][shippedIdx];
   const features = ['x1', 'x2', 'x3'].slice(0, shippedIdx + 1);
   const coef = chosen.coef;
-  const categoryShift: Record<string, number> = {};
-  const useCategory = false;
+  const categoryShift: Record<string, number> = chosen.shifts || {};
+  const useCategory = shippedIdx === 2;
 
   const predict = (row: TradedRow): number => {
     // implied = exp(fit) * growthFactor * ageFactor
@@ -329,6 +362,7 @@ export function fitValueModel(trades: TradedRow[]): ValueModel {
       // no listed_at but age is in features: fall back to the TVL-only core.
       fit = coef[0] + coef[1] * row.x.x1;
     }
+    if (useCategory) fit += categoryShift[row.p.category] || 0;
     return Math.exp(fit);
   };
 
