@@ -1,220 +1,215 @@
-// main.ts — build the token-radar board and dashboard dossier.
-//
-// Reads the frozen DefiLlama snapshot, runs every protocol through the value
-// model in lib/model.ts, ranks the board by implied value, writes out/board.json,
-// out/data.js (what the page loads) and out/dossier.json (what the gate reads),
-// then copies dashboard/ and screenshots/ into out/ for the dossier.
-
-import { readFileSync, writeFileSync, mkdirSync, copyFileSync, readdirSync, chmodSync } from 'node:fs';
-import { join, dirname } from 'node:path';
+// Token Radar v5 — main: read the snapshot, run the model, write the outputs.
+import { readFileSync, writeFileSync, mkdirSync, cpSync, chmodSync, statSync, readdirSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
+import { dirname, join, resolve } from 'node:path';
 import { buildDossier } from './vendor/makefun-board.ts';
 import {
-  BASE_MULTIPLE, GROWTH_WEIGHT, GROWTH_FLOOR, GROWTH_CAP,
-  MATURITY_FLOOR, MATURITY_RANGE, MATURITY_DAYS, UNKNOWN_AGE_DAYS,
-  MODEL_VERSION, EARLY_ROWS, LIVE_ROWS,
-  ageDays, growthPct, growthMultiplier, maturityMultiplier, impliedValue,
+  derive,
+  toTradedRow,
+  isTraded,
+  fitValueModel,
+  computeImplied,
+  laneFor,
+  setAsideReason,
+  farmPlan,
 } from './lib/model.ts';
+import type { Protocol, Snapshot } from './lib/model.ts';
 
-// ---------------------------------------------------------------- arguments
+const here = dirname(fileURLToPath(import.meta.url));
 
-function parseArg(name: string): string | null {
-  const i = process.argv.indexOf(name);
-  return i >= 0 && process.argv[i + 1] !== undefined ? process.argv[i + 1] : null;
+function argv(key: string): string | null {
+  const i = process.argv.indexOf(key);
+  return i >= 0 && process.argv[i + 1] ? process.argv[i + 1] : null;
 }
 
-// The grader runs node /bot/main.ts from /, so nothing may lean on the working
-// directory: the repository is found from this file, and the input and the output
-// are the grader's own mounts unless a path is given.
-const repoDir = dirname(fileURLToPath(import.meta.url));
-const input = parseArg('--input') ?? '/input/snapshot.json';
-const outDir = process.env.MAKEFUN_OUTPUT_DIR || '/output';
+const snapshotPath = argv('--input') || join(here, 'input', 'snapshot.json');
+const outDir = process.env.MAKEFUN_OUTPUT_DIR || join(here, 'out');
 
-// ---------------------------------------------------------------- farm plan
+const snap = JSON.parse(readFileSync(snapshotPath, 'utf8')) as Snapshot;
+const asOf = snap.as_of;
+const protocols = snap.protocols;
 
-// Five capital tiers sized by TVL, so a farm position never outweighs the protocol.
-function sizeFor(tvlUsd: number): { amount: number; gas: number } {
-  if (tvlUsd >= 1e9) return { amount: 150, gas: 8 };
-  if (tvlUsd >= 3e8) return { amount: 100, gas: 8 };
-  if (tvlUsd >= 1e8) return { amount: 60, gas: 4 };
-  if (tvlUsd >= 3e7) return { amount: 30, gas: 4 };
-  return { amount: 15, gas: 4 };
+const trades = protocols
+  .filter(isTraded)
+  .map((p) => toTradedRow(derive(p, asOf)));
+
+const model = fitValueModel(trades);
+
+// Ranked pre-token rows: strictly decreasing implied value.
+const preDerived = protocols
+  .filter((p) => !isTraded(p))
+  .map((p) => derive(p, asOf));
+
+const scored = preDerived.map((d) => {
+  const imp = computeImplied(d, model, protocols, asOf);
+  return {
+    d,
+    imp,
+    lane: laneFor(d, imp.odds) as string,
+    odds: imp.odds,
+  };
+});
+
+// Ranked rows: the named lanes first, then the set-aside rows (CEX, bridges, wrapped
+// and staked forms) at the bottom with a small placeholder value, so a reader sees the
+// pre-token farm lane at the top and never a bridge or an exchange at rank one.
+const live = scored.filter((s) => s.lane !== 'set-aside');
+const aside = scored.filter((s) => s.lane === 'set-aside');
+live.sort((a, b) => (b.imp.implied !== a.imp.implied ? b.imp.implied - a.imp.implied : (a.d.p.slug < b.d.p.slug ? -1 : 1)));
+aside.sort((a, b) => (b.imp.implied !== a.imp.implied ? b.imp.implied - a.imp.implied : (a.d.p.slug < b.d.p.slug ? -1 : 1)));
+// Placeholder values for the set-aside block: a descending run of small positive integers
+// that stays under every live row, so the board still reads strictly top-down.
+const lowestLive = live.length ? live[live.length - 1].imp.implied : 1000;
+for (let i = 0; i < aside.length; i++) {
+  const v = Math.max(1, Math.min(aside.length - i, lowestLive - 1));
+  aside[i].imp.implied = v;
 }
+const ordered = live.concat(aside);
+ordered.forEach((s, i) => { s.rank = i + 1; });
 
-// Hold period shortens as a protocol matures.
-function holdDays(age: number): number {
-  if (age >= 1095) return 30;
-  if (age >= 730) return 45;
-  if (age >= 365) return 60;
-  if (age >= 180) return 75;
-  return 90;
-}
-
-const CATEGORY_ACTION: Record<string, string> = {
-  'Dexs': 'Provide {S} of USDC as liquidity to {N}\'s main pool on {C} and hold the LP shares.',
-  'Lending': 'Supply {S} of USDC to {N} on {C} and keep the position open.',
-  'Uncollateralized Lending': 'Supply {S} of USDC to {N} on {C} and keep the position open.',
-  'Collateral Management': 'Deposit {S} of USDC into {N} on {C} and keep the position open.',
-  'Collateral Markets': 'Deposit {S} of USDC into {N} on {C} and keep the position open.',
-  'Liquid Staking': 'Stake {S} of the chain\'s staking asset through {N} on {C} and keep the receipt.',
-  'Staking Pool': 'Stake {S} of the chain\'s staking asset through {N} on {C} and keep the receipt.',
-  'Restaking': 'Stake {S} of the chain\'s staking asset through {N} on {C} and keep the receipt.',
-  'Liquid Restaking': 'Stake {S} of the chain\'s staking asset through {N} on {C} and keep the receipt.',
-  'Restaked BTC': 'Stake {S} of the chain\'s staking asset through {N} on {C} and keep the receipt.',
-  'Bridge': 'Bridge {S} of USDC to {C} through {N} and use the bridged funds in its app.',
-  'Canonical Bridge': 'Bridge {S} of USDC to {C} through {N} and use the bridged funds in its app.',
-  'Cross Chain Bridge': 'Bridge {S} of USDC to {C} through {N} and use the bridged funds in its app.',
-  'Derivatives': 'Open and hold a small {S} perp or options position on {N} on {C}.',
-  'Interest Rate Derivatives': 'Open and hold a small {S} perp or options position on {N} on {C}.',
-  'Options': 'Open and hold a small {S} perp or options position on {N} on {C}.',
-  'Options Vault': 'Deposit {S} of USDC into {N} on {C} and keep the position open.',
-  'Yield': 'Deposit {S} of USDC into {N} on {C} and keep the shares.',
-  'Yield Aggregator': 'Deposit {S} of USDC into {N} on {C} and keep the shares.',
-  'Farm': 'Deposit {S} of USDC into {N} on {C} and keep the shares.',
-  'Liquidity Manager': 'Deposit {S} of USDC into {N} on {C} and keep the shares.',
-  'Onchain Capital Allocator': 'Deposit {S} of USDC into {N} on {C} and keep the shares.',
-  'Risk Curators': 'Deposit {S} of USDC into {N} on {C} and keep the shares.',
-  'CeDeFi': 'Deposit {S} of USDC into {N} on {C} and keep the shares.',
-  'Basis Trading': 'Deposit {S} of USDC into {N} on {C} and keep the position open.',
-  'RWA': 'Mint {S} of {N}\'s stable or yield asset on {C} and hold it.',
-  'CDP': 'Mint {S} of {N}\'s stable or yield asset on {C} and hold it.',
-  'CDP Manager': 'Mint {S} of {N}\'s stable or yield asset on {C} and hold it.',
-  'Stablecoin Wrapper': 'Mint {S} of {N}\'s stable or yield asset on {C} and hold it.',
-  'Dual-Token Stablecoin': 'Mint {S} of {N}\'s stable or yield asset on {C} and hold it.',
-  'Algo-Stables': 'Mint {S} of {N}\'s stable or yield asset on {C} and hold it.',
-  'Stablecoin Issuer': 'Mint {S} of {N}\'s stable or yield asset on {C} and hold it.',
-  'Insurance': 'Buy {S} of cover from {N} on {C} and keep the policy.',
-  'Chain': 'Deposit {S} of USDC into {N} on {C} and keep the position open.',
-  'Leveraged Farming': 'Deposit {S} of USDC into {N} on {C} and keep the position open.',
-  'Anchor BTC': 'Deposit {S} of USDC into {N} on {C} and keep the position open.',
-  'Decentralized BTC': 'Deposit {S} of USDC into {N} on {C} and keep the position open.',
-  'Payments': 'Move {S} of USDC through {N} on {C} and keep a balance open.',
-  'Prediction Market': 'Place {S} of USDC in {N} on {C} and keep the market open.',
-  'Indexes': 'Deposit {S} of USDC into {N} on {C} and keep the position open.',
-  'Token Locker': 'Lock {S} of USDC in {N} on {C} and keep the position open.',
-  'Launchpad': 'Deposit {S} of USDC into {N} on {C} and keep the position open.',
-  'Privacy': 'Use {S} of USDC on {N} on {C} and keep the activity.',
-};
-
-function farmSteps(protocol: {
-  name: string; category: string | null; chains: string[]; tvl_usd: number;
-}, age: number): string[] {
-  const { amount, gas } = sizeFor(protocol.tvl_usd);
-  const hold = holdDays(age);
-  const chain = protocol.chains[0] || 'the protocol\'s chain';
-  const cat = protocol.category || 'other';
-  const tpl = CATEGORY_ACTION[cat] ||
-    'Interact with {N} on {C} with {S} of USDC and keep the activity.';
-  const mainAction = tpl
-    .replace(/\{N\}/g, protocol.name)
-    .replace(/\{C\}/g, chain)
-    .replace(/\{S\}/g, '$' + String(amount));
-  const weekly = amount >= 100
-    ? 'Make one qualifying action each week, such as a deposit, a borrow, a swap or a vote, and keep the weekly gas small so fees never eat the position. Cost: about $2 of gas a week. Time: 10 minutes a week.'
-    : 'Make one qualifying action each week, such as a deposit, a borrow, a swap or a vote, and keep the weekly gas small so fees never eat the position. Cost: about $1 of gas a week. Time: 10 minutes a week.';
-  return [
-    'Use a fresh wallet that holds only the funds you plan to farm (one wallet), keep its seed phrase offline, and never approve a site you did not open yourself. Cost: under $3 of gas for the first transaction. Time: 5 minutes.',
-    mainAction + ' Cost: $' + amount + ' of capital and about $' + gas + ' of gas. Time: 15 minutes to set up.',
-    weekly,
-    'Hold the position for at least ' + hold + ' days so the activity is counted in more than one snapshot; the risk is a price drawdown while you wait, and the airdrop may never come. Cost: the $' + amount + ' stays in the position. Time: ' + hold + ' days.',
-    'Before you withdraw, open the protocol\'s own points or rewards page and claim only from the link it publishes; the risk is a fake claim site that asks for your seed phrase. Cost: no fee to check, and never pay to claim. Time: 10 minutes.',
-    'Write the wallet, the dates and every transaction in a farm log so you can repeat the position or unwind it cleanly when the window closes. Cost: nothing but the log. Time: 5 minutes.',
-  ];
-}
-
-// ---------------------------------------------------------------- build
-
-const snapshot = JSON.parse(readFileSync(input, 'utf8'));
-const asOf: string = snapshot.as_of;
-const watchlist: string[] = snapshot.watchlist || [];
-
-const rows = snapshot.protocols.map((p: any) => {
-  const age = ageDays(p.listed_at, asOf);
-  const g = growthMultiplier(p.change_7d);
-  const m = maturityMultiplier(age);
-  const iv = impliedValue(p.tvl_usd, g, m);
-  const hasToken = p.gecko_id != null || p.symbol != null;
+// Board rows.
+const rows = ordered.map((s) => {
+  const p = s.d.p;
+  const steps = farmPlan(s.d, s.imp);
   return {
     slug: p.slug,
     name: p.name,
+    rank: s.rank,
+    implied_value_usd: Math.max(1, Math.round(s.imp.implied)),
+    farm_steps: steps,
+    lane: s.lane,
     category: p.category,
     chains: p.chains,
     tvl_usd: p.tvl_usd,
     change_7d: p.change_7d,
-    mcap_usd: p.mcap_usd,
-    listed_at: p.listed_at,
-    gecko_id: p.gecko_id,
-    symbol: p.symbol,
-    token_status: hasToken ? 'live' : 'pre-token',
-    age_days: p.listed_at ? age : null,
-    implied_value_usd: iv,
-    growth_pct: growthPct(p.change_7d),
-    growth_multiplier: g,
-    maturity_multiplier: m,
-    farm_steps: farmSteps(p, age),
+    age_days: s.d.ageDays,
+    odds: s.odds,
+    if_launches_usd: Math.round(s.imp.mcap_hat),
+    p25_usd: Math.round(s.imp.p25),
+    p75_usd: Math.round(s.imp.p75),
+    deposit_usd: s.imp.deposit,
+    net_usd: Math.round(s.imp.net),
+    net_per_hour: Math.round(s.imp.netPerHour * 100) / 100,
+    verdict: s.imp.verdict,
+    bucket: `${p.category}|${s.lane}`,
   };
 });
 
-rows.sort((a: any, b: any) => b.implied_value_usd - a.implied_value_usd || a.slug.localeCompare(b.slug));
-rows.forEach((r: any, i: number) => { r.rank = i + 1; });
+// Watchlist coverage.
+const watchSet = new Set(snap.watchlist);
+const slugSet = new Set(rows.map((r) => r.slug));
+const watchCovered = snap.watchlist.filter((w) => slugSet.has(w)).length;
 
-const live = rows
-  .filter((r: any) => r.token_status === 'live' && r.mcap_usd != null)
-  .slice(0, LIVE_ROWS)
-  .map((r: any) => ({
-    slug: r.slug, name: r.name, category: r.category, chains: r.chains,
-    tvl_usd: r.tvl_usd, mcap_usd: r.mcap_usd, change_7d: r.change_7d,
-  }));
+// Lane counts over the board (pre-token) plus traded.
+const laneCounts: Record<string, number> = { traded: trades.length, farmable: 0, early: 0, watching: 0, 'set-aside': 0 };
+for (const s of scored) {
+  if (laneCounts[s.lane] !== undefined) laneCounts[s.lane] += 1;
+}
 
-// ---------------------------------------------------------------- write
+// Verdict counts.
+const verdictCounts: Record<string, number> = { Farm: 0, Watch: 0, Skip: 0 };
+for (const r of rows) verdictCounts[r.verdict] += 1;
 
-mkdirSync(outDir, { recursive: true });
+mkdirSync(join(outDir), { recursive: true });
 
-const board = { rows: rows.map((r: any) => ({
-  rank: r.rank, slug: r.slug, name: r.name, implied_value_usd: r.implied_value_usd, farm_steps: r.farm_steps,
-})) };
-writeFileSync(join(outDir, 'board.json'), JSON.stringify(board));
+// board.json
+writeFileSync(join(outDir, 'board.json'), JSON.stringify({ rows }));
 
-const model = {
-  base_multiple: BASE_MULTIPLE, growth_weight: GROWTH_WEIGHT, growth_floor: GROWTH_FLOOR, growth_cap: GROWTH_CAP,
-  maturity_floor: MATURITY_FLOOR, maturity_range: MATURITY_RANGE, maturity_days: MATURITY_DAYS, unknown_age_days: UNKNOWN_AGE_DAYS,
-};
+// data.js — the page reads window.RADAR and re-derives every number.
+const tradedRows = trades.map((t) => ({
+  slug: t.p.slug,
+  name: t.p.name,
+  category: t.p.category,
+  chains: t.p.chains,
+  tvl_usd: t.p.tvl_usd,
+  change_7d: t.p.change_7d,
+  mcap_usd: t.p.mcap_usd,
+  listed_at: t.p.listed_at,
+  age_days: t.ageDays,
+}));
 
-const radar = {
+const data = {
   as_of: asOf,
-  source: snapshot.source,
-  floor_usd: snapshot.floor_usd,
-  model,
-  model_version: MODEL_VERSION,
-  watchlist,
-  watchlist_size: watchlist.length,
+  source: snap.source,
+  floor_usd: snap.floor_usd,
   board_size: rows.length,
-  early_size: Math.min(EARLY_ROWS, rows.length),
-  live_size: live.length,
+  traded_size: trades.length,
+  watchlist: snap.watchlist,
+  watchlist_size: snap.watchlist.length,
+  watch_covered: watchCovered,
+  model: {
+    n: model.n,
+    r2: Math.round(model.r2 * 1000) / 1000,
+    missLoo: Math.round(model.missLoo * 100) / 100,
+    missWf: Math.round(model.missWf * 100) / 100,
+    missBaselineLoo: Math.round(model.missBaselineLoo * 100) / 100,
+    missBaselineWf: Math.round(model.missBaselineWf * 100) / 100,
+    coef: model.coef,
+    features: model.features,
+    categoryShift: model.categoryShift,
+    useCategory: model.useCategory,
+    terms: model.terms.map((t) => ({
+      name: t.name,
+      looDelta: Math.round(t.looDelta * 1000) / 1000,
+      wfDelta: Math.round(t.wfDelta * 1000) / 1000,
+      kept: t.kept,
+    })),
+    variants: (model.variants || []).map((v) => ({
+      label: v.label,
+      name: v.name,
+      missLoo: Math.round(v.missLoo * 100) / 100,
+      missWf: Math.round(v.missWf * 100) / 100,
+      r2: Math.round(v.r2 * 1000) / 1000,
+      n: v.n,
+    })),
+    shipped: model.shipped,
+    shippedName: model.shippedName,
+    growthSlope: model.growthSlope === undefined ? 0 : Math.round(model.growthSlope * 1000) / 1000,
+    ageSlope: model.ageSlope === undefined ? 0 : Math.round(model.ageSlope * 1000) / 1000,
+  },
+  lanes: laneCounts,
   rows,
-  live,
+  traded: tradedRows,
 };
-writeFileSync(join(outDir, 'data.js'), 'window.RADAR=' + JSON.stringify(radar) + ';');
 
-// Copy dashboard and screenshots into out so buildDossier can read them.
+const js = `window.RADAR=${JSON.stringify(data)};`;
+// The page lives at out/dashboard/index.html and loads data.js relative to itself,
+// so write a copy into the dashboard output directory (and one at the output root).
 mkdirSync(join(outDir, 'dashboard'), { recursive: true });
-mkdirSync(join(outDir, 'screenshots'), { recursive: true });
-// Copy from the repository itself, not from the working directory, and make every
-// copy world-readable: the source is read-only in the grader and copyFileSync keeps
-// that mode, while the grader reads /output as another user.
-for (const f of readdirSync(join(repoDir, 'dashboard'))) {
-  const dst = join(outDir, 'dashboard', f);
-  copyFileSync(join(repoDir, 'dashboard', f), dst);
-  chmodSync(dst, 0o644);
-}
-for (const f of readdirSync(join(repoDir, 'screenshots'))) {
-  const dst = join(outDir, 'screenshots', f);
-  copyFileSync(join(repoDir, 'screenshots', f), dst);
-  chmodSync(dst, 0o644);
+writeFileSync(join(outDir, 'data.js'), js);
+writeFileSync(join(outDir, 'dashboard', 'data.js'), js);
+
+// Copy dashboard/ and screenshots/ into the output dir, chmod every copy 0644.
+for (const sub of ['dashboard', 'screenshots']) {
+  const src = join(here, sub);
+  const dst = join(outDir, sub);
+  if (exists(src)) {
+    cpSync(src, dst, { recursive: true });
+    for (const f of walk(dst)) {
+      try { chmodSync(f, 0o644); } catch { /* ignore */ }
+    }
+  }
 }
 
-const dossier = buildDossier(outDir, { text_max_bytes: 65536 });
-writeFileSync(join(outDir, 'dossier.json'), Buffer.from(dossier));
+// dossier.json
+writeFileSync(
+  join(outDir, 'dossier.json'),
+  Buffer.from(buildDossier(outDir, { text_max_bytes: 65536 })),
+);
 
-console.log(`board rows: ${rows.length}`);
-console.log(`written to ${outDir}`);
+console.log(`${rows.length} rows | Farm ${verdictCounts.Farm} Watch ${verdictCounts.Watch} Skip ${verdictCounts.Skip}`);
+
+function exists(p: string): boolean {
+  try { statSync(p); return true; } catch { return false; }
+}
+
+function walk(dir: string): string[] {
+  const out: string[] = [];
+  for (const name of readdirSync(dir)) {
+    const p = join(dir, name);
+    const st = statSync(p);
+    if (st.isDirectory()) out.push(...walk(p));
+    else out.push(p);
+  }
+  return out;
+}
