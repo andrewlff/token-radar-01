@@ -22,7 +22,11 @@ function argv(key: string): string | null {
   return i >= 0 && process.argv[i + 1] ? process.argv[i + 1] : null;
 }
 
-const snapshotPath = argv('--input') || join(here, 'input', 'snapshot.json');
+// The grader mounts the competition's input read-only at /input and an empty writable
+// /output, and runs with a working directory of / (never the repository), so both
+// paths come from the environment it sets, not from a path beside this file.
+const inputDir = process.env.MAKEFUN_INPUT_DIR || '/input';
+const snapshotPath = argv('--input') || join(inputDir, 'snapshot.json');
 const outDir = process.env.MAKEFUN_OUTPUT_DIR || join(here, 'out');
 
 const snap = JSON.parse(readFileSync(snapshotPath, 'utf8')) as Snapshot;
