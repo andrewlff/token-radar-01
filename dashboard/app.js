@@ -431,7 +431,7 @@
   $('reset').addEventListener('click', function () {
     state.lane = 'all'; state.laneSet = false; state.cat = 'all'; state.tvl = 'all';
     state.minOdds = 0; state.q = ''; state.sort = { key: 'rank', dir: 1 };
-    $('fOdds').value = '0'; $('fSearch').value = ''; $('fCat').value = 'all'; $('fTvl').value = 'all'; $('fLane').value = 'all';
+    $('fOdds').value = '0'; $('fSearch').value = ''; $('fCat').value = 'all'; $('fTvl').value = 'all';
     refreshChips(); buildCatFilter(); bindTheads(); render();
   });
   $('csv').addEventListener('click', function () {
